@@ -1,0 +1,11 @@
+<launch>
+  <arg name="config" />
+  <arg name="fcu_system_id" default="1" />
+  <arg name="sender_system_id" default="255" />
+  <node pkg="indoor_nav" type="tilt_guided_replay.py" name="tilt_guided_replay" output="screen"
+        required="true" respawn="false">
+    <param name="config" value="$(arg config)" />
+    <param name="fcu_system_id" value="$(arg fcu_system_id)" />
+    <param name="sender_system_id" value="$(arg sender_system_id)" />
+  </node>
+</launch>

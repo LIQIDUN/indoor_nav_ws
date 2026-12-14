@@ -1,0 +1,18 @@
+# Only for the isolated default hexa SITL world. Survey EKF-origin fence before field use.
+trajectory:
+  file: line.yaml
+  publish_rate: 50.0
+flight:
+  takeoff_height: 2.0
+  start_hold_time: 3.0
+  end_hold_time: 2.5
+heading:
+  yaw_deg: 90.0  # ENU: north; do not rotate the trajectory axes
+limits:
+  fence_enu_m: [[-2.0, 2.0], [-2.0, 2.8], [0.25, 2.45]]
+  speed_mps: 0.65
+  accel_mps2: 0.65
+  start_error_m: 0.18
+  start_speed_mps: 0.15
+  heading_error_deg: 15.0
+  tracking_error_m: 0.50

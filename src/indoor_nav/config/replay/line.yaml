@@ -1,0 +1,27 @@
+name: line
+frame: takeoff_enu
+basis: power_descending_seconds
+segments:
+- duration: 5.0
+  coefficients:
+    east:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    north:
+    - 0.0024960000000000004
+    - -0.0312
+    - 0.104
+    - 0.0
+    - 0.0
+    - 0.0
+    up:
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 2.0
