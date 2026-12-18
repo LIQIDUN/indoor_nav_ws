@@ -42,8 +42,8 @@ class Trial:
         self.base = args.port
         self.replay = None
 
-    def record(self, reason, **details):
-        line = dict(event=reason, monotonic=time.monotonic(), **details)
+    def record(self, event, **details):
+        line = dict(event=event, monotonic=time.monotonic(), **details)
         print(json.dumps(line), flush=True)
         self.events.write(json.dumps(line) + '\n')
 
@@ -83,8 +83,9 @@ class Trial:
         cfg = yaml.safe_load(config_path.read_text())
         cfg['trajectory']['file'] = str(config_path.parent / (self.args.trajectory+'.yaml'))
         cfg['trajectory']['publish_rate'] = self.args.rate
-        if self.args.case == 'start-mismatch':
-            cfg['heading']['yaw_deg'] = -90.
+        cfg['heading']['yaw_deg'] = self.args.yaw
+        if self.args.case == 'heading-timeout':
+            cfg['heading']['align_timeout'] = 2.
         if self.args.case == 'invalid':
             cfg['flight']['takeoff_height'] = .25
         self.cfg = self.out / 'effective.yaml'
@@ -104,8 +105,12 @@ class Trial:
         ]
         self.mavros = self.start('mavros.log', 'roslaunch', 'mavros', 'apm.launch',
                                  f'fcu_url:=udp://127.0.0.1:{self.base}@', 'gcs_url:=')
+        self.start('bag.log', 'rosbag', 'record', '-O', str(self.out/'flight.bag'),
+                   '/tilt_guided_replay/status', '/tilt_guided_replay/reference',
+                   '/mavros/state', '/mavros/local_position/pose',
+                   '/mavros/local_position/velocity_local', '/mavros/imu/data', '/mavlink/to')
         self.start('sitl.log', str(self.args.sitl), '--model', 'hexa', '--speedup', '1', '--wipe',
-                   '--defaults', params, '--home', '35.363261,149.165230,584,0',
+                   '--defaults', params, '--home', f'35.363261,149.165230,584,{self.args.home_yaw}',
                    '--base-port', str(self.base), '--rc-in-port', str(self.base+9),
                    '--serial0', f'udpclient:127.0.0.1:{self.base}', '--serial1', 'none')
         if self.args.case not in ('restart',):
@@ -193,6 +198,39 @@ class Trial:
         move = [row for row in refs if row['stage'] == 'REPLAY']
         assert len(move) > 20 and move[0]['elapsed'] < .015
         assert all(b['time_usec']>a['time_usec'] for a,b in zip(refs, refs[1:]))
+        assert all(b['monotonic']-a['monotonic'] < .20 for a,b in zip(refs, refs[1:]))
+        first = refs[0]
+        before = refs[refs.index(move[0])-1]
+        assert first['phase_id'] in (40,50) and before['phase_id'] == 50
+        assert before['position_ned'] == move[0]['position_ned']
+        assert before['yaw_ref_ned_rad'] == move[0]['yaw_ref_ned_rad']
+        assert all(row['position_ned'] == first['position_ned']
+                   and row['velocity_ned'] == [0.,0.,0.] for row in refs[:refs.index(move[0])])
+        expected = {0:'IDLE', 10:'ARMED_WAIT', 20:'TAKEOFF', 30:'HOVER_SETTLE',
+                    40:'HEADING_ALIGN', 50:'HEADING_SETTLE', 60:'REPLAY', 70:'END_HOLD',
+                    80:'LANDING', 90:'COMPLETED', 100:'MANUAL_OVERRIDE', 110:'ABORTED'}
+        for row in self.statuses + refs:
+            assert row['phase_name'] == expected[row['phase_id']]
+            assert row['trajectory_active'] is (row['phase_id'] == 60)
+            assert row['stamp_ros_ns'] > 0
+        phases = [row['phase_id'] for row in self.statuses if row['session'] == session
+                  and 20 <= row['phase_id'] <= 90]
+        sequence = list(dict.fromkeys(phases))
+        assert sequence in ([20,30,40,50,60,70,80,90], [20,30,50,60,70,80,90]), sequence
+        angle_steps = []
+        for a, b in zip(refs, refs[1:]):
+            diff = b['yaw_ref_ned_rad']-a['yaw_ref_ned_rad']
+            delta = math.atan2(math.sin(diff), math.cos(diff))
+            angle_steps.append(delta)
+            dt = b['monotonic']-a['monotonic']
+            assert abs(delta) <= math.radians(5.)*min(dt,.05) + 1.e-8
+        if abs(sum(angle_steps)) > .01:
+            assert all(step*sum(angle_steps) >= -1.e-12 for step in angle_steps)
+        self.record('heading', session=session, rotation_deg=math.degrees(sum(angle_steps)),
+                    first_yaw_deg=math.degrees(first['yaw_ref_ned_rad']),
+                    final_yaw_deg=math.degrees(move[0]['yaw_ref_ned_rad']),
+                    pre_replay_s=move[0]['monotonic']-first['monotonic'])
+
         gaps = [b['monotonic']-a['monotonic'] for a,b in zip(move, move[1:])]
         averages = sum(gaps)/len(gaps)
         errors = [row['error_m'] for row in move]
@@ -205,6 +243,15 @@ class Trial:
                     rmse=math.sqrt(sum(e*e for e in errors)/len(errors)), max_error=max(errors),
                     terminal_error=finish['error_m'], expected_closure=math.dist(expected0, expected1),
                     actual_closure=math.dist(actual0, actual1))
+
+    def sitl_disturbance(self, name, strength, duration_ms):
+        from mavros_msgs.msg import ParamValue
+        from mavros_msgs.srv import ParamSet
+        set_param = self.rospy.ServiceProxy('/mavros/param/set', ParamSet)
+        assert set_param(f'SIM_{name}', ParamValue(real=strength)).success
+        started = time.monotonic()
+        assert set_param(f'SIM_{name.split("_")[0]}_TIME', ParamValue(integer=duration_ms)).success
+        return started
 
     def run(self):
         self.configure()
@@ -230,13 +277,42 @@ class Trial:
         self.enter()
         self.until(lambda: self.seen('TAKEOFF', 1) or self.seen('ABORT', 1), 9., 'Replay entry')
         assert not self.seen('ABORT', 1), self.statuses[-3:]
-        if self.args.case == 'start-mismatch':
-            self.until(lambda: self.seen('ABORT', 1), 70., 'bad start pose abort')
-            assert not self.refs and 'did not settle' in self.seen('ABORT', 1)[-1]['reason']
+        if self.args.case == 'heading-timeout':
+            self.until(lambda: self.seen('ABORT', 1), 70., 'heading timeout abort')
+            assert self.refs and not self.seen('REPLAY', 1)
+            assert 'timed out' in self.seen('ABORT', 1)[-1]['reason']
+            assert self.seen('LAND', 1)[0]['phase_id'] == 110
             assert not self.armed and self.mode == 9 and self.land == 1
             return
         self.until(lambda: self.refs or self.seen('ABORT', 1), 45., 'first replay setpoint')
         assert not self.seen('ABORT', 1), self.statuses[-5:]
+        if self.args.case == 'align-disturbance':
+            assert self.refs[0]['phase_id'] == 40
+            self.tick(.8)
+            disturbed_at = self.sitl_disturbance('SHOVE_X', 2., 300)
+            self.until(lambda: self.seen('REPLAY', 1) or self.seen('ABORT', 1), 65., 'align after shove')
+            replay = self.seen('REPLAY', 1)[0]['t_monotonic']
+            unstable = [row['monotonic'] for row in self.refs
+                        if disturbed_at <= row['monotonic'] < replay and row['phase_id'] == 40
+                        and math.hypot(*row['actual_velocity_ned']) > .15]
+            assert unstable and replay-unstable[-1] >= 5.
+            self.record('position stability recovered after SITL shove',
+                        last_speed_violation=unstable[-1], replay_at=replay)
+
+        if self.args.case == 'settle-disturbance':
+            self.until(lambda: self.seen('HEADING_SETTLE', 1), 65., 'heading settle')
+            self.tick(2.5)
+            assert not self.seen('REPLAY', 1)
+            disturbed_at = self.sitl_disturbance('TWIST_Z', 75., 400)
+            self.until(lambda: self.seen('REPLAY', 1) or self.seen('ABORT', 1), 40., 'settle restarts')
+            replay = self.seen('REPLAY', 1)[0]['t_monotonic']
+            unstable = [row['monotonic'] for row in self.refs
+                        if disturbed_at <= row['monotonic'] < replay
+                        and abs(row['actual_yaw_rate_rad_s']) > math.radians(3.)]
+            assert unstable and replay - unstable[-1] >= 5.
+            self.record('settle restarted after SITL yaw disturbance',
+                        last_rate_violation=unstable[-1], replay_at=replay)
+
         if self.args.case == 'mavros-loss':
             self.tick(.8)
             self.mavros.send_signal(signal.SIGINT)
@@ -257,6 +333,8 @@ class Trial:
             if self.args.case == 'takeover':
                 self.pwm[2], self.pwm[4] = 1500, 1700
                 self.until(lambda: self.mode == 5 and self.seen('ABORT', 1), 8., 'RC takeover')
+                assert self.seen('ABORT', 1)[0]['phase_id'] == 100
+                assert not self.seen('REPLAY', 1)
                 count = len(self.refs)
                 self.tick(1.5)
                 assert self.mode == 5 and len(self.refs) <= count+1 and not self.seen('LAND', 1)
@@ -281,6 +359,10 @@ class Trial:
                 count = len(self.refs)
                 self.tick(.6)
                 assert len(self.refs) == count and self.mode == 17
+                if self.args.case == 'stall':
+                    self.until(lambda: self.seen('ABORT', 1), 5., 'abort after reference stall')
+                    assert self.seen('ABORT', 1)[0]['phase_id'] == 110
+                    assert not self.seen('REPLAY', 1)
             from mavros_msgs.srv import SetMode
             self.rospy.ServiceProxy('/mavros/set_mode', SetMode)(0, 'LAND')
             self.until(lambda: self.land == 1 and not self.armed, 40., 'operator normal LAND')
@@ -323,8 +405,10 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--trajectory', default='line', choices=('line','hover','segments','closed','circle'))
     parser.add_argument('--rate', type=float, default=50.)
+    parser.add_argument('--yaw', type=float, default=90., help='absolute ENU heading in degrees')
+    parser.add_argument('--home-yaw', type=float, default=0., help='SITL initial NED yaw in degrees')
     parser.add_argument('--case', default='nominal', choices=('nominal','twice','restart','takeover','stall','kill',
-                                                              'start-mismatch','invalid','mavros-loss'))
+                                                              'heading-timeout','invalid','mavros-loss','align-disturbance','settle-disturbance'))
     args = parser.parse_args()
     args.sitl = args.sitl.resolve()
     args.config = args.config.resolve()

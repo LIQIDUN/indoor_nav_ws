@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """RC-triggered, ground-relative polynomial replay over the existing MAVROS FCU link."""
+from enum import IntEnum
 import json
 import math
 from pathlib import Path
@@ -20,10 +21,35 @@ LAND = 9
 HB_MAX_AGE = 1.7
 DATA_MAX_AGE = .55
 MAX_PUBLISH_GAP = .20
+MAX_HEADING_DT = .05
+HEADING_STAGES = ('HEADING_ALIGN', 'HEADING_SETTLE')
+# Stabilize and Loiter are pilot-control modes and are not Mode 33's
+# stream-timeout recovery modes. HEARTBEAT itself carries no mode reason.
+PILOT_MODES = (0, 5)
+SAFETY_STATES = (ap.MAV_STATE_CRITICAL, ap.MAV_STATE_EMERGENCY)
 TELEMETRY = dict(HEARTBEAT=0, ATTITUDE=30, LOCAL_POSITION_NED=32, GLOBAL_POSITION_INT=33,
                  EKF_STATUS_REPORT=193, EXTENDED_SYS_STATE=245, COMMAND_ACK=77)
 STREAM_HZ = dict(ATTITUDE=10, LOCAL_POSITION_NED=25, GLOBAL_POSITION_INT=10,
                  EKF_STATUS_REPORT=5, EXTENDED_SYS_STATE=10)
+
+
+class FlightPhase(IntEnum):
+    IDLE = 0
+    ARMED_WAIT = 10
+    TAKEOFF = 20
+    HOVER_SETTLE = 30
+    HEADING_ALIGN = 40
+    HEADING_SETTLE = 50
+    REPLAY = 60
+    END_HOLD = 70
+    LANDING = 80
+    COMPLETED = 90
+    MANUAL_OVERRIDE = 100
+    ABORTED = 110
+
+
+def wrap_angle(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 def positive(mapping, key):
@@ -45,14 +71,19 @@ class Settings:
         self.takeoff = positive(flight, 'takeoff_height')
         self.start_hold = positive(flight, 'start_hold_time')
         self.end_hold = positive(flight, 'end_hold_time')
-        self.yaw = math.radians(finite_number(data['heading']['yaw_deg']))
-        self.head_ned = enu_ned((math.cos(self.yaw), math.sin(self.yaw), 0.))
+        heading = {'align_rate_deg_s': 5., 'settle_rate_deg_s': 3.,
+                   'settle_time': 5., 'align_timeout': 60., **data['heading']}
+        self.yaw_target = wrap_angle(math.pi/2. - math.radians(finite_number(heading['yaw_deg'])))
+        self.align_rate = math.radians(positive(heading, 'align_rate_deg_s'))
+        self.settle_rate = math.radians(positive(heading, 'settle_rate_deg_s'))
+        self.heading_hold = positive(heading, 'settle_time')
+        self.heading_timeout = positive(heading, 'align_timeout')
         self.fence = tuple(tuple(map(finite_number, limits)) for limits in limits['fence_enu_m'])
         if len(self.fence) != 3 or any(len(box) != 2 or box[0] >= box[1] for box in self.fence):
             raise ValueError('expected three ordered ENU fence intervals')
         self.start_error = positive(limits, 'start_error_m')
         self.start_speed = positive(limits, 'start_speed_mps')
-        self.heading_error = math.radians(positive(limits, 'heading_error_deg'))
+        self.heading_error = math.radians(positive({'heading_error_deg': 3., **limits}, 'heading_error_deg'))
         self.tracking_error = positive(limits, 'tracking_error_m')
         self.trajectory.check_flight(self.takeoff, positive(limits, 'speed_mps'), positive(limits, 'accel_mps2'))
 
@@ -85,29 +116,48 @@ class Replay:
         self.saw_land = False
         self.ack = None
         self.last_position_boot = None
-        self.publish_status(trajectory=config.trajectory.name)
+        self.trajectory_name = config.trajectory.name
+        self.disarm_seen = True
+        self.stage_metadata = {}
+        self.publish_status()
         self.sub = rospy.Subscriber('/mavlink/from', Mavlink, self.receive,
                                     queue_size=60, tcp_nodelay=True)
 
-    def publish_status(self, **metadata):
-        config = self.config
-        status = dict(session=self.session, stage=self.phase, mode=self.mode, t_monotonic=time.monotonic(),
-                      ground_ned=self.ground, start_monotonic=self.started, end_monotonic=self.ended)
-        if config:
-            status.update(trajectory=config.trajectory.name, rate_hz=config.rate)
+    def phase_fields(self):
+        phase_name = {
+            'WAIT_MODE': 'IDLE', 'START_HOLD': 'HOVER_SETTLE', 'ABORT': 'ABORTED',
+            'LAND': 'ABORTED' if self.land_reason else 'LANDING',
+        }.get(self.phase, self.phase)
+        phase = FlightPhase[phase_name]
+        legacy = 'ABORT' if self.phase == 'MANUAL_OVERRIDE' else self.phase
+        return dict(stage=legacy, phase_id=phase.value, phase_name=phase.name,
+                    trajectory_active=(phase == FlightPhase.REPLAY))
+
+    def publish_status(self, *, periodic=False, **metadata):
+        self.status_at = time.monotonic() + 1.
+        status = dict(session=self.session, mode=self.mode, t_monotonic=time.monotonic(),
+                      stamp_ros_ns=rospy.Time.now().to_nsec(), ground_ned=self.ground,
+                      start_monotonic=self.started, end_monotonic=self.ended,
+                      trajectory=self.trajectory_name, **self.phase_fields())
+        if self.config:
+            status['rate_hz'] = self.config.rate
+        status.update(self.stage_metadata)
         status.update(metadata)
         self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
-        rospy.loginfo('TiltGuided replay %s', status)
+        if not periodic:
+            rospy.loginfo('TiltGuided replay %s', status)
 
     def stage(self, phase, **metadata):
         self.phase = phase
-        self.publish_status(**metadata)
+        self.stage_metadata = metadata
+        self.publish_status()
 
     def finish(self, phase, **metadata):
         self.stage(phase, **metadata)
         self.entry = None
         self.config = None
-        self.phase = 'WAIT_MODE'
+        now = time.monotonic()
+        self.disarm_seen = self.get('HEARTBEAT', now, HB_MAX_AGE) is not None and not self.armed(now)
 
     def receive(self, raw):
         if raw.msgid not in TELEMETRY.values():
@@ -150,7 +200,10 @@ class Replay:
                         self.saw_land = True
                         self.publish_status(land_confirmed=True, reason=self.land_reason)
                     return
-                self.finish('ABORT', reason=f'pilot or FCU changed mode to {self.mode}')
+                pilot_control = (self.mode in PILOT_MODES and msg.system_status not in SAFETY_STATES
+                                 and self.armed(now) and not self.land_reason)
+                self.finish('MANUAL_OVERRIDE' if pilot_control else 'ABORT',
+                            reason=f'pilot or FCU changed mode to {self.mode}')
 
     def get(self, name, now, age=DATA_MAX_AGE):
         row = self.rx.get(name)
@@ -207,12 +260,16 @@ class Replay:
     def begin(self, now):
         edge = self.entry
         self.entry = None
-        self.session += 1
+        if self.phase != 'ARMED_WAIT':
+            self.session += 1
         self.ground = self.started = self.ended = None
         self.saw_land = False
         self.land_reason = ''
+        self.last_send = None
+        self.takeoff_accepted = False
         try:
             self.config = Settings(self.path)
+            self.trajectory_name = self.config.trajectory.name
             if not self.owner_ok or self.raw_pub.get_num_connections() == 0:
                 raise ValueError('no exclusive MAVROS command route')
             if now-edge > .5 or not self.armed(now):
@@ -246,9 +303,12 @@ class Replay:
     def command_outcome(self, command):
         return self.ack[1] if self.ack and self.ack[0] == command else None
 
-    def send_reference(self, now, elapsed, pos, vel, endpoint=False):
+    def send_reference(self, now, elapsed, pos, vel, yaw, yaw_rate):
         ref = self.config.trajectory
-        if endpoint:
+        if self.started is None:
+            index = 0
+            state = (ref.start, ZERO, ZERO, ZERO, ZERO)
+        elif self.phase != 'REPLAY':
             index = len(ref.segments)-1
             state = (ref.end, ZERO, ZERO, ZERO, ZERO)
         else:
@@ -258,15 +318,73 @@ class Replay:
         error = math.dist(local, pos)
         if error > self.config.tracking_error:
             raise ValueError(f'tracking deviation {error:.3f} m')
-        stamp = self.wire.reference(time.monotonic_ns(), derivatives, self.config.head_ned)
+        heading = (math.cos(self.yaw_ref), math.sin(self.yaw_ref), 0.)
+        stamp = self.wire.reference(time.monotonic_ns(), derivatives, heading)
         self.last_send = now
         self.ref_pub.publish(String(data=json.dumps(dict(
-            session=self.session, trajectory=ref.name, stage=self.phase, elapsed=elapsed,
-            segment=index, time_usec=stamp, monotonic=now, position_ned=local,
-            velocity_ned=derivatives[1], acceleration_ned=derivatives[2],
-            actual_position_ned=pos, actual_velocity_ned=vel, error_m=error), allow_nan=False)))
+            session=self.session, trajectory=ref.name, elapsed=elapsed, **self.phase_fields(),
+            segment=index, time_usec=stamp, monotonic=now, stamp_ros_ns=rospy.Time.now().to_nsec(),
+            position_ned=local, velocity_ned=derivatives[1], acceleration_ned=derivatives[2],
+            actual_position_ned=pos, actual_velocity_ned=vel, error_m=error,
+            yaw_ref_ned_rad=self.yaw_ref, actual_yaw_ned_rad=yaw,
+            actual_yaw_rate_rad_s=yaw_rate), allow_nan=False)))
         period = 1. / self.config.rate
         self.next_ref = max(self.next_ref + period, now + period*.5)
+
+    def start_pose_ready(self, airborne, pos, vel):
+        target = tuple(a+b for a, b in zip(self.ground, enu_ned(self.config.trajectory.start)))
+        return (airborne.landed_state == ap.MAV_LANDED_STATE_IN_AIR
+                and math.dist(pos, target) <= self.config.start_error
+                and math.hypot(*vel) <= self.config.start_speed)
+
+    def start_heading(self, now, yaw):
+        # Native launch hover holds zero yaw rate. Seed its first OACT reference
+        # from fresh attitude, bounded to one nominal step for a near-exact match.
+        self.yaw_ref = yaw
+        self.deadline = now + self.config.heading_timeout
+        self.stable_since = None
+        self.next_ref = now
+        if abs(wrap_angle(self.config.yaw_target-yaw)) <= min(
+                self.config.heading_error, self.config.align_rate/self.config.rate):
+            self.yaw_ref = self.config.yaw_target
+            self.stage('HEADING_SETTLE')
+        else:
+            self.stage('HEADING_ALIGN')
+
+    def heading_ready(self, yaw, yaw_rate):
+        return (abs(wrap_angle(yaw-self.config.yaw_target)) <= self.config.heading_error
+                and abs(yaw_rate) <= self.config.settle_rate)
+
+    def advance_heading(self, now, ready):
+        cfg = self.config
+        if self.phase == 'HEADING_ALIGN' and self.last_send is not None:
+            dt = max(0., min(now-self.last_send, MAX_HEADING_DT))
+            step = cfg.align_rate*dt
+            error = wrap_angle(cfg.yaw_target-self.yaw_ref)
+            if abs(error) <= step:
+                self.yaw_ref = cfg.yaw_target
+                self.stage('HEADING_SETTLE')
+            else:
+                self.yaw_ref = wrap_angle(self.yaw_ref + math.copysign(step, error))
+        if self.phase == 'HEADING_SETTLE':
+            if not ready:
+                self.stable_since = None
+            elif self.stable_since is None:
+                self.stable_since = now
+            elif now-self.stable_since >= cfg.heading_hold:
+                self.started = now
+                self.stage('REPLAY')
+
+    def yaw_rate(self, now):
+        # ArduPilot ATTITUDE rates are body gyro components. Project onto the
+        # Euler yaw coordinate used by the absolute NED heading check.
+        att = self.get('ATTITUDE', now)
+        if not all(math.isfinite(x) for x in (att.roll, att.pitch, att.pitchspeed, att.yawspeed)):
+            raise ValueError('invalid angular feedback')
+        cos_pitch = math.cos(att.pitch)
+        if abs(cos_pitch) < .1:
+            raise ValueError('invalid pitch for yaw-rate estimate')
+        return (att.pitchspeed*math.sin(att.roll) + att.yawspeed*math.cos(att.roll))/cos_pitch
 
     def request_land(self, now, reason=''):
         self.land_reason = reason
@@ -276,6 +394,10 @@ class Replay:
         self.ack = None
         self.stage('LAND', reason=reason)
         self.wire.command(ap.MAV_CMD_NAV_LAND)
+        if self.last_send is not None:
+            # Leave one publish period for LAND on the queue-size-one MAVROS
+            # route before resuming the hold stream pending the LAND heartbeat.
+            self.next_ref = max(self.next_ref, now + 1./self.config.rate)
 
     def step(self, now):
         hb = self.get('HEARTBEAT', now, HB_MAX_AGE)
@@ -283,8 +405,20 @@ class Replay:
             if self.mode is not None:
                 self.disconnect('heartbeat timed out')
             return
-        if self.entry is not None and self.config is None:
-            self.begin(now)
+        if self.config is None:
+            armed = self.armed(now)
+            landed = self.get('EXTENDED_SYS_STATE', now)
+            if not armed:
+                self.disarm_seen = True
+                if self.phase == 'ARMED_WAIT':
+                    self.stage('WAIT_MODE')
+            elif (self.disarm_seen and self.phase != 'ARMED_WAIT' and self.mode != TILT_GUIDED
+                  and landed and landed.landed_state == ap.MAV_LANDED_STATE_ON_GROUND):
+                self.session += 1
+                self.ground = self.started = self.ended = None
+                self.stage('ARMED_WAIT')
+            if self.entry is not None:
+                self.begin(now)
         if self.config is None:
             if now >= self.stream_setup_at and self.mode != TILT_GUIDED and self.raw_pub.get_num_connections() > 0:
                 # The existing routes and stream rates are left alone when they supply fresh feedback.
@@ -304,7 +438,7 @@ class Replay:
         if self.mode != TILT_GUIDED or not self.armed(now) or not self.owner_ok:
             self.finish('ABORT', reason='mode, arming or command ownership lost')
             return
-        if hb.system_status in (ap.MAV_STATE_CRITICAL, ap.MAV_STATE_EMERGENCY):
+        if hb.system_status in SAFETY_STATES:
             self.finish('ABORT', reason='FCU reports a safety fault')
             return
 
@@ -313,65 +447,75 @@ class Replay:
             pos, vel, yaw = self.pose(now)
             if airborne is None:
                 raise ValueError('landed-state feedback timed out')
-            self.check_actual_fence(pos, self.phase in ('REPLAY', 'END_HOLD'))
+            self.check_actual_fence(pos, self.phase in (*HEADING_STAGES, 'REPLAY', 'END_HOLD'))
             if self.phase == 'TAKEOFF':
                 result = self.command_outcome(ap.MAV_CMD_NAV_TAKEOFF)
-                if result == ap.MAV_RESULT_ACCEPTED:
-                    self.stable_since = None
-                    self.deadline = now + 24.
+                if not self.takeoff_accepted:
+                    if result == ap.MAV_RESULT_ACCEPTED:
+                        self.takeoff_accepted = True
+                        self.deadline = now + 24.
+                    elif result is not None or now >= self.deadline:
+                        raise ValueError(f'takeoff command not confirmed, result={result}')
+                if not self.takeoff_accepted:
+                    return
+                if self.start_pose_ready(airborne, pos, vel):
+                    self.stable_since = now
                     self.stage('START_HOLD')
-                elif result is not None or now >= self.deadline:
-                    raise ValueError(f'takeoff command not confirmed, result={result}')
-            elif self.phase == 'START_HOLD':
-                target = tuple(a+b for a, b in zip(self.ground, enu_ned(self.config.trajectory.start)))
-                yaw_error = math.atan2(math.sin(yaw-math.pi/2.+self.config.yaw),
-                                       math.cos(yaw-math.pi/2.+self.config.yaw))
-                stable = (airborne.landed_state == ap.MAV_LANDED_STATE_IN_AIR and
-                          math.dist(pos, target) <= self.config.start_error and
-                          math.sqrt(sum(v*v for v in vel)) <= self.config.start_speed and
-                          abs(yaw_error) <= self.config.heading_error)
-                if not stable:
+                elif now >= self.deadline:
+                    self.request_land_on_timeout(now, airborne, 'start pose, height or speed did not settle')
+                    return
+            if self.phase == 'START_HOLD':
+                if not self.start_pose_ready(airborne, pos, vel):
                     self.stable_since = None
                 elif self.stable_since is None:
                     self.stable_since = now
                 elif now-self.stable_since >= self.config.start_hold:
-                    self.started = self.next_ref = now
-                    self.stage('REPLAY')
-                    self.send_reference(now, 0., pos, vel)
+                    self.start_heading(now, yaw)
                 if self.phase == 'START_HOLD' and now >= self.deadline:
-                    raise ValueError('start pose, height, speed or heading did not settle')
-            elif self.phase in ('REPLAY', 'END_HOLD', 'LAND'):
-                if self.phase == 'LAND':
-                    result = self.command_outcome(ap.MAV_CMD_NAV_LAND)
-                    if now >= self.deadline or (result is not None and result != ap.MAV_RESULT_ACCEPTED):
-                        raise ValueError('native LAND request not confirmed')
-                    if self.ended is None:
-                        return  # pre-stream safety landing has no active terminal reference
-                if now-self.last_send > MAX_PUBLISH_GAP:
-                    raise ValueError('trajectory scheduler delayed, stream stopped')
-                if now < self.next_ref:
+                    self.request_land_on_timeout(now, airborne, 'start pose, height or speed did not settle')
                     return
-                duration = self.config.trajectory.duration
-                elapsed = now-self.started
-                if self.phase == 'REPLAY' and elapsed >= duration:
-                    self.ended = now
-                    self.stage('END_HOLD')
-                self.send_reference(now, min(duration, elapsed), pos, vel, self.phase != 'REPLAY')
-                if self.phase == 'END_HOLD' and now-self.ended >= self.config.end_hold:
-                    self.request_land(now)
+            if self.phase == 'LAND':
+                result = self.command_outcome(ap.MAV_CMD_NAV_LAND)
+                if now >= self.deadline or (result is not None and result != ap.MAV_RESULT_ACCEPTED):
+                    raise ValueError('native LAND request not confirmed')
+                if self.last_send is None:
+                    return
+            if self.phase not in (*HEADING_STAGES, 'REPLAY', 'END_HOLD', 'LAND'):
+                return
+            if self.last_send is not None and now-self.last_send > MAX_PUBLISH_GAP:
+                raise ValueError('trajectory scheduler delayed, stream stopped')
+            if self.phase in HEADING_STAGES and now >= self.deadline:
+                self.request_land_on_timeout(now, airborne, 'heading alignment or settling timed out')
+                return
+            yaw_rate = self.yaw_rate(now)
+            if self.phase in HEADING_STAGES:
+                ready = self.start_pose_ready(airborne, pos, vel) and self.heading_ready(yaw, yaw_rate)
+                if now >= self.next_ref:
+                    self.advance_heading(now, ready)
+                elif not ready:
+                    # Reset immediately on unstable telemetry, including between sends.
+                    self.stable_since = None
+            duration = self.config.trajectory.duration
+            elapsed = 0. if self.started is None else now-self.started
+            if self.phase == 'REPLAY' and elapsed >= duration:
+                self.ended = now
+                self.stage('END_HOLD')
+            if now < self.next_ref:
+                return
+            self.send_reference(now, min(duration, elapsed), pos, vel, yaw, yaw_rate)
+            if self.phase == 'END_HOLD' and now-self.ended >= self.config.end_hold:
+                self.request_land(now)
         except (ValueError, OverflowError) as exc:
-            # Before a stream, the FCU waits in hover. Request a single native LAND
-            # only with live 33, confirmed airborne state and healthy position feedback.
-            if (self.phase == 'START_HOLD' and airborne and
-                    airborne.landed_state == ap.MAV_LANDED_STATE_IN_AIR and now >= self.deadline):
-                try:
-                    self.pose(now)
-                except ValueError:
-                    pass
-                else:
-                    self.request_land(now, str(exc))
-                    return
-            self.finish('ABORT', reason=str(exc))
+            reason = f'{self.land_reason} ({exc})' if self.land_reason else str(exc)
+            self.finish('ABORT', reason=reason)
+
+    def request_land_on_timeout(self, now, airborne, reason):
+        # This runs only after live Mode 33, command ownership and navigation
+        # checks. Native LAND is issued once, with hold streamed until handover.
+        if airborne.landed_state == ap.MAV_LANDED_STATE_IN_AIR:
+            self.request_land(now, reason)
+        else:
+            self.finish('ABORT', reason=reason)
 
     def run(self):
         while not rospy.is_shutdown():
@@ -383,7 +527,10 @@ class Replay:
                 except (OSError, rosgraph.MasterError, rosgraph.MasterFailure):
                     self.owner_ok = False
             with self.lock:
-                self.step(time.monotonic())
+                now = time.monotonic()
+                self.step(now)
+                if now >= self.status_at:
+                    self.publish_status(periodic=True)
             time.sleep(.002)
 
 
