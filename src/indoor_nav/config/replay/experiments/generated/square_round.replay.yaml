@@ -1,0 +1,28 @@
+# Offline example. Verify the EKF-origin fence before deployment.
+trajectory:
+  file: square_round.yaml
+  publish_rate: 50.0
+flight:
+  takeoff_height: 1.0
+  start_hold_time: 3.0
+  end_hold_time: 2.5
+heading:
+  yaw_deg: 90.0
+  align_rate_deg_s: 5.0
+  settle_rate_deg_s: 3.0
+  settle_time: 5.0
+  align_timeout: 60.0
+limits:
+  fence_enu_m:
+  - - -1.5
+    - 1.5
+  - - -1.5
+    - 1.5
+  - - 0.25
+    - 1.75
+  speed_mps: 0.65
+  accel_mps2: 0.65
+  start_error_m: 0.18
+  start_speed_mps: 0.15
+  heading_error_deg: 3.0
+  tracking_error_m: 0.5

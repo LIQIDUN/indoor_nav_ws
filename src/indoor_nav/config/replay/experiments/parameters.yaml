@@ -1,0 +1,31 @@
+# SI units. The flight window excludes ingress, braking/return, and landing.
+takeoff_height_m: 1.0
+yaw_enu_deg: 90.0
+speed_limit_mps: 0.65
+accel_limit_mps2: 0.65
+# Example EKF-origin fence for offline checks with ground_enu = [0, 0, 0].
+fence_enu_m: [[-1.5, 1.5], [-1.5, 1.5], [0.25, 1.75]]
+circle:
+  diameter_m: 1.5
+  speed_mps: 0.25
+  test_s: 60.0
+  ramp_s: 2.5
+square_stop:
+  side_m: 1.5
+  speed_mps: 0.27
+  test_s: 60.0
+  corner_ramp_s: 1.4
+  corner_hold_s: 0.0
+  ramp_s: 2.5  # exit time warp
+square_round:
+  side_m: 1.5
+  radius_m: 0.24  # tangent setback on each edge
+  speed_mps: 0.25
+  test_s: 60.0
+  ramp_s: 2.5
+sine_height:
+  low_m: 0.6
+  high_m: 1.4
+  peak_speed_mps: 0.4
+  test_s: 60.0
+  ramp_s: 2.5
