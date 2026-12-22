@@ -55,6 +55,10 @@ class Segment:
             if sum(abs(c) for c in coeffs) > 1.e6:
                 raise ValueError('ill-scaled polynomial coefficients')
             axes.append(Polynomial(coeffs))
+        return cls.from_normalized(duration, axes)
+
+    @classmethod
+    def from_normalized(cls, duration, axes):
         return cls(duration, tuple(tuple(p.deriv(k) / duration**k for p in axes) for k in range(5)))
 
     def evaluate(self, u):
@@ -67,8 +71,11 @@ class Trajectory:
             data = yaml.safe_load(stream)
         if data['frame'] != 'takeoff_enu' or data['basis'] != 'power_descending_seconds':
             raise ValueError('expected takeoff_enu and power_descending_seconds')
-        self.name = str(data['name'])
-        self.segments = tuple(Segment.from_yaml(row) for row in data['segments'])
+        self._initialize(str(data['name']), tuple(Segment.from_yaml(row) for row in data['segments']))
+
+    def _initialize(self, name, segments):
+        self.name = name
+        self.segments = segments
         if not self.segments:
             raise ValueError('trajectory has no segments')
         self.ends = tuple(np.cumsum([s.duration for s in self.segments]))

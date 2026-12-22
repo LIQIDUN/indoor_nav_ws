@@ -53,8 +53,10 @@ class MavrosWire:
         self.send(ap.MAVLink_command_long_message(
             self.target, FCU_COMPONENT, number, 0, *values, *([0.] * (7-len(values)))))
 
-    def reference(self, monotonic_ns, derivatives_ned, head_ned):
-        values = tuple(value for array in (*derivatives_ned, head_ned, (0.,)*3, (0.,)*3) for value in array)
+    def reference(self, monotonic_ns, derivatives_ned, head_ned,
+                  head_rate_ned=(0., 0., 0.), head_acc_ned=(0., 0., 0.)):
+        values = tuple(value for array in (*derivatives_ned, head_ned, head_rate_ned, head_acc_ned)
+                       for value in array)
         if len(values) != 24 or not all(math.isfinite(value) for value in values):
             raise ValueError('invalid OACT reference')
         self.last_usec = max(self.last_usec + 1, monotonic_ns // 1000)

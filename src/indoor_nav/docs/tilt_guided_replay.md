@@ -28,6 +28,26 @@ roslaunch indoor_nav tilt_guided_replay.launch config:=/absolute/path/to/replay.
 - `/tilt_guided_replay/status` 在阶段切换时立即发布，平时约每秒刷新一次。JSON 保留任务编号、轨迹名、模式、地面原点、阶段、起止时间和终止原因。`/tilt_guided_replay/reference` 同步记录阶段、NED 位置和速度、期望加速度及位置误差，新增 NED 期望航向、实际航向和实际欧拉偏航速率（rad、rad/s）。`stamp_ros_ns` 是节点发送时的 ROS 时间（纳秒），可与同一时钟下的传感器记录对齐。`t_monotonic` 或 `monotonic` 是本机单调秒，`time_usec` 用于 OACT 参考排序，`elapsed` 为正式轨迹时间，预对齐阶段为 0。
 - 音频与惯性采集节点无需变更。需要合并记录时，将以上两个话题加入录制话题清单。使用同一 ROS master。
 
+## AM Full3D Phase II 轨迹
+
+`trajectory.file` 可指向 AM 的 `am.phase2.playback.v1` JSON 或五方法实验的
+`*.raw.json`（HB、B0、DS-10、DS-50、DS-100）。以现有 Replay YAML 为配置入口，
+将文件路径换为所需 JSON，并在 `limits` 下填写与目标 QuadTilt 配置一致的
+`tilt_max_deg`、`tilt_rate_deg_s` 和 `tilt_accel_deg_s2`。原有场地围栏、速度、
+加速度、首点及跟踪检查仍适用。轨迹的固定航向由 JSON 的 `yaw_rad` 给出，
+`heading` 中的对齐和平稳时间参数继续生效。
+
+加载后将原始首点平移至起飞点正上方的 `flight.takeoff_height`。整条位置曲线
+使用同一偏移，保留原有航向、倾转曲线和各段物理时长。正式重放阶段发送 AM
+Full3D 的 NED 机头方向及其一、二阶导数。终点保持期间固定机头方向，保持终端
+倾转参考，经过 `end_hold_time` 后请求原生 LAND。符合条件的 QuadTilt LAND 由
+固件处理回正等待。参考日志增加计划倾转角、角速度、角加速度及 NED 机头方向
+和导数，实际倾转需从飞控和机构观测获取。
+
+HB 的原场景证书和当前场地的执行条件分别核对。导入器检查轨迹和 Replay
+配置的运动约束，五方法 raw 的通用验收状态用于检查记录是否可读作候选参考，
+DS 与 B0 的原始认证结论见实验报告。AM 输入描述飞行参考与旋翼倾转。
+
 ## 航向预对齐参数
 
 | YAML 键 | 单位 | 缺省值 |

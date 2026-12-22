@@ -13,6 +13,7 @@ import rospy
 from std_msgs.msg import String
 import yaml
 
+from indoor_nav.replay_am import AMTrajectory
 from indoor_nav.replay_mavlink import MavrosWire, ap
 from indoor_nav.replay_polynomial import Trajectory, ZERO, enu_ned, finite_number
 
@@ -64,16 +65,25 @@ class Settings:
         with path.open() as stream:
             data = yaml.safe_load(stream)
         replay, flight, limits = data['trajectory'], data['flight'], data['limits']
-        self.trajectory = Trajectory(path.parent / replay['file'])
+        self.takeoff = positive(flight, 'takeoff_height')
+        trajectory_path = path.parent / replay['file']
+        self.am = trajectory_path.suffix.lower() == '.json'
+        if self.am:
+            self.trajectory = AMTrajectory(trajectory_path, self.takeoff)
+            self.trajectory.check_tilt_limits(positive(limits, 'tilt_max_deg'),
+                                              positive(limits, 'tilt_rate_deg_s'),
+                                              positive(limits, 'tilt_accel_deg_s2'))
+        else:
+            self.trajectory = Trajectory(trajectory_path)
         self.rate = finite_number(replay['publish_rate'])
         if not 25. <= self.rate <= 100.:
             raise ValueError('publish_rate must be between 25 and 100 Hz')
-        self.takeoff = positive(flight, 'takeoff_height')
         self.start_hold = positive(flight, 'start_hold_time')
         self.end_hold = positive(flight, 'end_hold_time')
         heading = {'align_rate_deg_s': 5., 'settle_rate_deg_s': 3.,
                    'settle_time': 5., 'align_timeout': 60., **data['heading']}
-        self.yaw_target = wrap_angle(math.pi/2. - math.radians(finite_number(heading['yaw_deg'])))
+        yaw_enu = self.trajectory.yaw if self.am else math.radians(finite_number(heading['yaw_deg']))
+        self.yaw_target = wrap_angle(math.pi/2. - yaw_enu)
         self.align_rate = math.radians(positive(heading, 'align_rate_deg_s'))
         self.settle_rate = math.radians(positive(heading, 'settle_rate_deg_s'))
         self.heading_hold = positive(heading, 'settle_time')
@@ -319,7 +329,20 @@ class Replay:
         if error > self.config.tracking_error:
             raise ValueError(f'tracking deviation {error:.3f} m')
         heading = (math.cos(self.yaw_ref), math.sin(self.yaw_ref), 0.)
-        stamp = self.wire.reference(time.monotonic_ns(), derivatives, heading)
+        am_reference = {}
+        if self.config.am and self.started is not None:
+            if self.phase == 'REPLAY':
+                tilt = ref.tilt_at(index, elapsed)
+            else:
+                terminal_tilt, _, _ = ref.tilt_at(index, ref.duration)
+                tilt = terminal_tilt, 0., 0.
+            head, head_rate, head_acc = ref.head_at(state, tilt)
+            stamp = self.wire.reference(time.monotonic_ns(), derivatives, head, head_rate, head_acc)
+            am_reference = dict(tilt_ref_rad=tilt[0], tilt_rate_ref_rad_s=tilt[1],
+                                tilt_accel_ref_rad_s2=tilt[2], head_ref_ned=head,
+                                head_rate_ref_ned=head_rate, head_acc_ref_ned=head_acc)
+        else:
+            stamp = self.wire.reference(time.monotonic_ns(), derivatives, heading)
         self.last_send = now
         self.ref_pub.publish(String(data=json.dumps(dict(
             session=self.session, trajectory=ref.name, elapsed=elapsed, **self.phase_fields(),
@@ -327,7 +350,7 @@ class Replay:
             position_ned=local, velocity_ned=derivatives[1], acceleration_ned=derivatives[2],
             actual_position_ned=pos, actual_velocity_ned=vel, error_m=error,
             yaw_ref_ned_rad=self.yaw_ref, actual_yaw_ned_rad=yaw,
-            actual_yaw_rate_rad_s=yaw_rate), allow_nan=False)))
+            actual_yaw_rate_rad_s=yaw_rate, **am_reference), allow_nan=False)))
         period = 1. / self.config.rate
         self.next_ref = max(self.next_ref + period, now + period*.5)
 
