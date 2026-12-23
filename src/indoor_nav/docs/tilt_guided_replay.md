@@ -96,3 +96,20 @@ python3 tools/tilt_replay_sitl.py --ardupilot ~/github/ardupilot \
 ```
 
 脚本以 SHA-256 固定飞控二进制，启动单独 ROS master、回环地址的 MAVROS 和原生 hexa SITL，并通过模拟 RC 装置解锁及切换模式。启动时回读 Motor Fail 关闭和原生解锁检查状态。不同试验用不同未占用的本机端口和新日志目录。脚本单独录制 `flight.bag`，同一目录保留 DataFlash `logs/*.BIN`、参考和状态 JSONL 以及试验事件。用 `--yaw` 指定 ENU 目标航向，`--home-yaw` 指定仿真起始 NED 航向。
+
+## HB 等五方法共用的机械臂作业
+
+`config/replay/am/sitl.yaml` 读取 Indoor Nav 目录中的 HB 飞行 JSON 和已通过 AM
+采样验收的 `arm_operation.json`。其他四种方法可替换飞行文件路径，共用关节
+作业文件。加载时核对飞行控制点、段时长与航向的身份。保存的机械臂验收适用
+原始规划终点与走廊。
+
+飞行段按原 16.7 s 执行，机械臂保持收纳。到点后保持飞行终端参考，先等待
+`end_hold_time`，再执行 1.75 s 展开、1.50 s 保持和 1.75 s 收回。发布最后一帧
+收纳指令后请求原生 LAND。
+
+`/tilt_guided_replay/arm_command` 为带时间戳的 `sensor_msgs/JointState`，记录
+`joint_2`、`joint_3`、`joint_4` 的期望角，单位 rad。录制现有任务 Bag 时将该
+话题加入列表，也可以给 launch 传入 `arm_bag_prefix` 单独录这个话题。
+`trajectory.arm_sitl_pwm: true` 启用仿真 PWM 映射与 MAVLink 舵机指令，默认关闭。
+该话题记录期望关节位置。

@@ -1,5 +1,9 @@
 <launch>
   <arg name="config" />
+  <arg name="arm_bag_prefix" default="" />
+  <node if="$(eval arg('arm_bag_prefix') != '')" pkg="rosbag" type="record"
+        name="replay_arm_recorder" args="-o &quot;$(arg arm_bag_prefix)&quot; /tilt_guided_replay/arm_command"
+        output="screen" />
   <arg name="fcu_system_id" default="1" />
   <arg name="sender_system_id" default="255" />
   <node pkg="indoor_nav" type="tilt_guided_replay.py" name="tilt_guided_replay" output="screen"

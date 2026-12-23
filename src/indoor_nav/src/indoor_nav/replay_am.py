@@ -1,4 +1,5 @@
 """Phase II Full3D reference loading and evaluation for Indoor Nav Replay."""
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -7,6 +8,12 @@ import numpy as np
 from numpy.polynomial import Polynomial
 
 from indoor_nav.replay_polynomial import CONTINUITY_TOL, Segment, Trajectory, enu_ned, extrema, finite_number
+
+
+def flight_identity(trajectory):
+    fields = ('cp_position_m', 'cp_tilt_rad', 'durations_s', 'yaw_rad')
+    payload = json.dumps([trajectory[key] for key in fields], separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def bernstein(controls):
@@ -76,6 +83,7 @@ class AMTrajectory(Trajectory):
         else:
             raise ValueError('expected AM Playback v1 or a five-method raw experiment record')
 
+        self.identity = flight_identity(trajectory)
         self.yaw = finite_number(trajectory['yaw_rad'])
         self.gravity = finite_number(gravity)
         if self.gravity <= 0.:

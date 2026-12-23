@@ -10,10 +10,12 @@ import time
 from mavros_msgs.msg import Mavlink
 import rosgraph
 import rospy
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 import yaml
 
 from indoor_nav.replay_am import AMTrajectory
+from indoor_nav.replay_arm import ArmOperation
 from indoor_nav.replay_mavlink import MavrosWire, ap
 from indoor_nav.replay_polynomial import Trajectory, ZERO, enu_ned, finite_number
 
@@ -80,6 +82,15 @@ class Settings:
             raise ValueError('publish_rate must be between 25 and 100 Hz')
         self.start_hold = positive(flight, 'start_hold_time')
         self.end_hold = positive(flight, 'end_hold_time')
+        arm_config = replay.get('arm_operation')
+        self.arm_operation = None
+        self.arm_sitl_pwm = replay.get('arm_sitl_pwm', False)
+        if type(self.arm_sitl_pwm) is not bool or (self.arm_sitl_pwm and not arm_config):
+            raise ValueError('arm_sitl_pwm requires an explicit arm operation')
+        if arm_config:
+            if not self.am:
+                raise ValueError('AM arm operation requires an AM flight trajectory')
+            self.arm_operation = ArmOperation(path.parent / arm_config, self.trajectory)
         heading = {'align_rate_deg_s': 5., 'settle_rate_deg_s': 3.,
                    'settle_time': 5., 'align_timeout': 60., **data['heading']}
         yaw_enu = self.trajectory.yaw if self.am else math.radians(finite_number(heading['yaw_deg']))
@@ -105,7 +116,8 @@ class Replay:
         self.lock = threading.RLock()
         self.status_pub = rospy.Publisher('~status', String, queue_size=10, latch=True)
         self.ref_pub = rospy.Publisher('~reference', String, queue_size=3)
-        self.raw_pub = rospy.Publisher('/mavlink/to', Mavlink, queue_size=1, tcp_nodelay=True)
+        self.arm_pub = rospy.Publisher('~arm_command', JointState, queue_size=3)
+        self.raw_pub = rospy.Publisher('/mavlink/to', Mavlink, queue_size=8, tcp_nodelay=True)
         self.wire = MavrosWire(self.raw_pub, int(rospy.get_param('~fcu_system_id', 1)),
                                int(rospy.get_param('~sender_system_id', 255)))
         self.master = rosgraph.Master(rospy.get_name())
@@ -190,7 +202,9 @@ class Replay:
                     self.disconnect('FCU time reset')
                 self.last_position_boot = msg.time_boot_ms
             if name == 'COMMAND_ACK':
-                if msg.target_system == self.wire.codec.srcSystem and msg.target_component == self.wire.codec.srcComponent:
+                if (msg.command in (ap.MAV_CMD_NAV_TAKEOFF, ap.MAV_CMD_NAV_LAND)
+                    and msg.target_system == self.wire.codec.srcSystem
+                    and msg.target_component == self.wire.codec.srcComponent):
                     self.ack = msg.command, msg.result, now
             if name != 'HEARTBEAT':
                 return
@@ -276,6 +290,8 @@ class Replay:
         self.saw_land = False
         self.land_reason = ''
         self.last_send = None
+        self.last_arm_pwm = None
+        self.arm_complete = False
         self.takeoff_accepted = False
         try:
             self.config = Settings(self.path)
@@ -353,6 +369,25 @@ class Replay:
             actual_yaw_rate_rad_s=yaw_rate, **am_reference), allow_nan=False)))
         period = 1. / self.config.rate
         self.next_ref = max(self.next_ref + period, now + period*.5)
+
+    def send_arm(self, now):
+        operation = self.config.arm_operation
+        if operation is None or self.phase == 'LAND':
+            return
+        elapsed = now - self.ended - self.config.end_hold if self.ended is not None else 0.
+        complete = elapsed >= operation.duration
+        angles = operation.stow if elapsed <= 0. or complete else operation.at(elapsed)
+        msg = JointState()
+        msg.header.stamp = rospy.Time.now()
+        msg.name = operation.joints
+        msg.position = angles
+        if self.config.arm_sitl_pwm and (complete or self.last_arm_pwm is None
+                                         or now - self.last_arm_pwm >= .1):
+            for channel, pulse in operation.pwm(angles):
+                self.wire.command(ap.MAV_CMD_DO_SET_SERVO, channel, pulse)
+            self.last_arm_pwm = now
+        self.arm_pub.publish(msg)
+        self.arm_complete = complete
 
     def start_pose_ready(self, airborne, pos, vel):
         target = tuple(a+b for a, b in zip(self.ground, enu_ned(self.config.trajectory.start)))
@@ -526,8 +561,12 @@ class Replay:
             if now < self.next_ref:
                 return
             self.send_reference(now, min(duration, elapsed), pos, vel, yaw, yaw_rate)
-            if self.phase == 'END_HOLD' and now-self.ended >= self.config.end_hold:
-                self.request_land(now)
+            if self.phase == 'END_HOLD':
+                hold_complete = now-self.ended >= self.config.end_hold
+                if hold_complete and (self.config.arm_operation is None or self.arm_complete):
+                    self.request_land(now)
+                    return
+            self.send_arm(now)
         except (ValueError, OverflowError) as exc:
             reason = f'{self.land_reason} ({exc})' if self.land_reason else str(exc)
             self.finish('ABORT', reason=reason)

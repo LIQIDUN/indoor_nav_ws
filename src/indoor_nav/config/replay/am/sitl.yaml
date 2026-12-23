@@ -1,0 +1,22 @@
+# QuadTilt Gazebo configuration. The PWM path is for SITL.
+trajectory:
+  file: flight_playback.json
+  arm_operation: arm_operation.json
+  arm_sitl_pwm: true
+  publish_rate: 50.0
+flight:
+  takeoff_height: 1.5
+  start_hold_time: 3.0
+  end_hold_time: 2.5
+heading: {}
+limits:
+  fence_enu_m: [[-1.0, 1.0], [-1.0, 4.2], [0.2, 3.2]]
+  speed_mps: 0.65
+  accel_mps2: 0.65
+  start_error_m: 0.18
+  start_speed_mps: 0.15
+  heading_error_deg: 3.0
+  tracking_error_m: 0.50
+  tilt_max_deg: 25.0
+  tilt_rate_deg_s: 5.0
+  tilt_accel_deg_s2: 10.0
