@@ -35,6 +35,11 @@ class StreamRequester:
             if type(hz) is not int or not 0 <= hz <= 65535:
                 raise ValueError('{} frequency must be an integer in [0, 65535]'.format(name))
             self.streams.append((stream_id, hz, name))
+        all_hz = rospy.get_param('~all_hz', 0)
+        if type(all_hz) is not int or not 0 <= all_hz <= 65535:
+            raise ValueError('all_hz must be an integer in [0, 65535]')
+        if all_hz:
+            self.streams = [(StreamRateRequest.STREAM_ALL, all_hz, 'ALL')]
         self.client = rospy.ServiceProxy('/mavros/set_stream_rate', StreamRate)
         rospy.Subscriber('/mavros/state', State, self.on_state, queue_size=10)
         rospy.on_shutdown(self.closed.set)

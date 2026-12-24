@@ -13,5 +13,6 @@ catkin_install_python(PROGRAMS
   scripts/mission_manager.py scripts/safety_supervisor.py
   scripts/relative_mission_manager.py scripts/v0_nav_health.py
   scripts/v0_request_streams.py scripts/tilt_guided_replay.py
+  scripts/replay_bag_recorder.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY config launch docs DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

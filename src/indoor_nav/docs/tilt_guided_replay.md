@@ -109,7 +109,35 @@ python3 tools/tilt_replay_sitl.py --ardupilot ~/github/ardupilot \
 收纳指令后请求原生 LAND。
 
 `/tilt_guided_replay/arm_command` 为带时间戳的 `sensor_msgs/JointState`，记录
-`joint_2`、`joint_3`、`joint_4` 的期望角，单位 rad。录制现有任务 Bag 时将该
-话题加入列表，也可以给 launch 传入 `arm_bag_prefix` 单独录这个话题。
+`joint_2`、`joint_3`、`joint_4` 的期望角，单位 rad。开启下述 Bag 入口时会一并录制该话题。
 `trajectory.arm_sitl_pwm: true` 启用仿真 PWM 映射与 MAVLink 舵机指令，默认关闭。
 该话题记录期望关节位置。
+
+### 收纳中断处理
+
+飞控心跳确认退出 Mode 33 后，Replay 停止飞行参考和原机械臂作业指令。
+如果最后发布的关节角仍未收纳，继续用同一 `arm_command` 话题发布从该组角度
+到收纳位的五次曲线，逐关节峰值速度上限为 15°/s。收纳只使用已发布指令，
+关节反馈可独立录包。收纳完成前不会启动新的飞行会话，重新进入 Mode 33 需要
+新的进模沿。正常结束时已发过收纳位，自动 LAND 继续走原流程。
+
+### 同一份 Bag 录制飞行和机械臂数据
+
+传入 `bag_prefix:=/path/to/experiment` 启动一个录包器。录包由
+`/mavros/state.armed` 触发，解锁开启，上锁后通过 SIGINT 正常关闭 Bag，再
+立即执行系统 sync。每次解锁生成独立的带时间戳文件。MAVROS 掉线本身不会
+结束录包。关闭 launch 时也会尝试正常关闭并同步仍打开的 Bag。`arm_bag_prefix` 仍可作为同一个录制入口的旧参数名。
+例如：
+
+```bash
+roslaunch indoor_nav tilt_guided_replay.launch config:=/path/to/replay.yaml bag_prefix:=/path/to/experiment
+```
+
+话题清单包含 onboard_ros_sensor 中原有的 12 个 MAVROS 话题、4 个飞行诊断话题，
+以及 Replay 状态、飞行参考、机械臂指令和 `/arm_control/joint_states`，共 20 个。
+如果另有机载录包器，请只启用一个负责本次实验的录包入口。
+
+开启录包时，等 MAVROS 确认连上飞控后，按 onboard_ros_sensor 的方式通过
+`/mavros/set_stream_rate` 请求全流 50 Hz。重连后重新请求。`bag_stream_rate:=0` 可跳过
+这次请求，沿用已有流率。Bag 按话题实际发布事件记录，缺少发布者的话题没有
+消息。机械臂反馈只用于记录。飞控自定义倾转字段仍从 BIN 飞后对齐合并。

@@ -15,7 +15,7 @@ from std_msgs.msg import String
 import yaml
 
 from indoor_nav.replay_am import AMTrajectory
-from indoor_nav.replay_arm import ArmOperation
+from indoor_nav.replay_arm import ArmOperation, ArmStow
 from indoor_nav.replay_mavlink import MavrosWire, ap
 from indoor_nav.replay_polynomial import Trajectory, ZERO, enu_ned, finite_number
 
@@ -138,6 +138,8 @@ class Replay:
         self.saw_land = False
         self.ack = None
         self.last_position_boot = None
+        self.last_arm_command = None
+        self.arm_recovery = None
         self.trajectory_name = config.trajectory.name
         self.disarm_seen = True
         self.stage_metadata = {}
@@ -217,6 +219,11 @@ class Replay:
                 self.entry = now
             if self.mode != TILT_GUIDED:
                 self.entry = None
+                if self.last_arm_command is not None and self.arm_recovery is None:
+                    config, angles = self.last_arm_command
+                    self.arm_recovery = (config, ArmStow(angles, config.arm_operation.stow))
+                    self.arm_recovery_elapsed = 0.
+                    self.arm_recovery_sent_at = None
                 if self.config is None:
                     return
                 if self.phase == 'LAND' and self.mode == LAND:
@@ -377,17 +384,41 @@ class Replay:
         elapsed = now - self.ended - self.config.end_hold if self.ended is not None else 0.
         complete = elapsed >= operation.duration
         angles = operation.stow if elapsed <= 0. or complete else operation.at(elapsed)
+        self.publish_arm_position(self.config, angles, now, complete)
+        self.arm_complete = complete
+
+    def publish_arm_position(self, config, angles, now, complete, *, allow_pwm=True):
+        operation = config.arm_operation
         msg = JointState()
         msg.header.stamp = rospy.Time.now()
         msg.name = operation.joints
         msg.position = angles
-        if self.config.arm_sitl_pwm and (complete or self.last_arm_pwm is None
+        if allow_pwm and config.arm_sitl_pwm and (complete or self.last_arm_pwm is None
                                          or now - self.last_arm_pwm >= .1):
             for channel, pulse in operation.pwm(angles):
                 self.wire.command(ap.MAV_CMD_DO_SET_SERVO, channel, pulse)
             self.last_arm_pwm = now
         self.arm_pub.publish(msg)
-        self.arm_complete = complete
+        self.last_arm_command = (config, angles) if angles != operation.stow else None
+
+    def step_arm_recovery(self, now):
+        config, trajectory = self.arm_recovery
+        period = 1. / config.rate
+        # A fresh Mode 33 entry is needed before another flight session can start.
+        self.entry = None
+        if self.arm_recovery_sent_at is not None:
+            if now - self.arm_recovery_sent_at < period:
+                return
+            # Do not skip over intermediate setpoints after a scheduler delay.
+            self.arm_recovery_elapsed += period
+        complete = self.arm_recovery_elapsed >= trajectory.duration
+        angles = trajectory.at(self.arm_recovery_elapsed)
+        self.publish_arm_position(config, angles, now, complete, allow_pwm=self.owner_ok)
+        self.arm_recovery_sent_at = now
+        if complete:
+            self.arm_recovery = None
+            rospy.loginfo('Arm recovery stow command sent')
+
 
     def start_pose_ready(self, airborne, pos, vel):
         target = tuple(a+b for a, b in zip(self.ground, enu_ned(self.config.trajectory.start)))
@@ -458,6 +489,9 @@ class Replay:
             self.next_ref = max(self.next_ref, now + 1./self.config.rate)
 
     def step(self, now):
+        if self.arm_recovery is not None:
+            self.step_arm_recovery(now)
+            return
         hb = self.get('HEARTBEAT', now, HB_MAX_AGE)
         if hb is None:
             if self.mode is not None:

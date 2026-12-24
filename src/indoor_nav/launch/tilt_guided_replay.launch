@@ -1,9 +1,36 @@
 <launch>
   <arg name="config" />
   <arg name="arm_bag_prefix" default="" />
-  <node if="$(eval arg('arm_bag_prefix') != '')" pkg="rosbag" type="record"
-        name="replay_arm_recorder" args="-o &quot;$(arg arm_bag_prefix)&quot; /tilt_guided_replay/arm_command"
-        output="screen" />
+  <arg name="bag_prefix" default="$(arg arm_bag_prefix)" />
+  <arg name="bag_stream_rate" default="50" />
+  <group if="$(eval arg('bag_prefix') != '')">
+    <node pkg="indoor_nav" type="replay_bag_recorder.py" name="replay_recorder" output="screen"
+          args="&quot;$(arg bag_prefix)&quot;
+            /mavros/imu/data
+            /mavros/imu/data_raw
+            /mavros/rc/in
+            /mavros/rc/out
+            /mavros/local_position/pose
+            /mavros/local_position/velocity
+            /mavros/global_position/rel_alt
+            /mavros/global_position/compass_hdg
+            /mavros/state
+            /mavros/battery
+            /mavros/esc_status
+            /mavros/esc_telemetry
+            /mavros/local_position/velocity_local
+            /mavros/extended_state
+            /mavros/estimator_status
+            /mavros/statustext/recv
+            /tilt_guided_replay/status
+            /tilt_guided_replay/reference
+            /tilt_guided_replay/arm_command
+            /arm_control/joint_states" />
+    <node if="$(eval arg('bag_stream_rate') != 0)" pkg="indoor_nav" type="v0_request_streams.py"
+          name="replay_request_bag_stream_rate" output="screen">
+      <param name="all_hz" type="int" value="$(arg bag_stream_rate)" />
+    </node>
+  </group>
   <arg name="fcu_system_id" default="1" />
   <arg name="sender_system_id" default="255" />
   <node pkg="indoor_nav" type="tilt_guided_replay.py" name="tilt_guided_replay" output="screen"

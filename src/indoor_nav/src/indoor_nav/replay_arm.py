@@ -58,3 +58,20 @@ class ArmOperation:
         if any(not 1000 <= value <= 2000 for value in values):
             raise ValueError('AM joint reference exceeds the SITL PWM range')
         return tuple(zip(self.channels, values))
+
+class ArmStow:
+    """Rest-to-rest quintic with a 15 degrees/s bound on every joint."""
+
+    def __init__(self, initial, stow):
+        self.initial = initial
+        self.stow = stow
+        self.delta = tuple(target - origin for origin, target in zip(initial, stow))
+        # The maximum derivative of 10u³ - 15u⁴ + 6u⁵ on [0, 1] is 15/8.
+        self.duration = max(map(abs, self.delta)) * (15. / 8.) / math.radians(15.)
+
+    def at(self, elapsed):
+        if elapsed >= self.duration:
+            return self.stow
+        u = max(0., elapsed) / self.duration
+        blend = u**3 * (10. + u * (-15. + 6. * u))
+        return tuple(origin + delta * blend for origin, delta in zip(self.initial, self.delta))
